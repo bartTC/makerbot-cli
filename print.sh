@@ -1,53 +1,108 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-PRINTER="${MAKERBOT_IP:-http://10.0.0.100}"
 CLIENT_ID="MakerWare"
 CLIENT_SECRET="secret"
+CONFIG_FILE="$HOME/.makerbotprint"
 
 # Check dependencies
-for cmd in curl jq; do
+for cmd in curl jq python3; do
   command -v "$cmd" &>/dev/null || { echo "Error: $cmd is required"; exit 1; }
 done
 
-# --- Step 1: Authenticate with the printer ---
-echo "Requesting authorization from printer at $PRINTER ..."
-RESP=$(curl -sf "$PRINTER/auth?response_type=code&client_id=$CLIENT_ID&client_secret=$CLIENT_SECRET")
-ANSWER_CODE=$(echo "$RESP" | jq -r '.answer_code')
+# --- Load or create settings ---
+load_config() {
+  if [ -f "$CONFIG_FILE" ]; then
+    source "$CONFIG_FILE"
+  fi
+}
 
-if [ -z "$ANSWER_CODE" ] || [ "$ANSWER_CODE" = "null" ]; then
-  echo "Error: Failed to get answer_code from printer."
-  echo "Response: $RESP"
-  exit 1
+save_config() {
+  cat > "$CONFIG_FILE" <<CONF
+PRINTER_IP="$PRINTER_IP"
+AUTH_CODE="$AUTH_CODE"
+CONF
+  chmod 600 "$CONFIG_FILE"
+}
+
+load_config
+
+# Prompt for printer IP if not saved
+if [ -z "${PRINTER_IP:-}" ]; then
+  read -rp "Printer IP address [10.0.0.100]: " INPUT_IP
+  PRINTER_IP="${INPUT_IP:-10.0.0.100}"
 fi
 
-echo ""
-echo ">>> Press the knob/button on your MakerBot+ to authorize <<<"
-echo ""
+PRINTER="http://$PRINTER_IP"
+PRINTER_HOST="$PRINTER_IP"
 
-# --- Step 2: Poll until user accepts on the printer ---
-while true; do
-  RESP=$(curl -sf "$PRINTER/auth?response_type=answer&client_id=$CLIENT_ID&client_secret=$CLIENT_SECRET&answer_code=$ANSWER_CODE")
-  ANSWER=$(echo "$RESP" | jq -r '.answer')
+# --- Token helper: get a token for a given context, re-auth if needed ---
+get_token() {
+  local context="$1"
 
-  case "$ANSWER" in
-    accepted)
-      AUTH_CODE=$(echo "$RESP" | jq -r '.code')
-      echo "Authorized!"
-      break
-      ;;
-    pending)
-      sleep 2
-      ;;
-    *)
-      echo "Authorization failed: $ANSWER"
-      exit 1
-      ;;
-  esac
-done
+  # Try existing auth code first
+  if [ -n "${AUTH_CODE:-}" ]; then
+    RESP=$(curl -sf "$PRINTER/auth?response_type=token&client_id=$CLIENT_ID&client_secret=$CLIENT_SECRET&context=$context&auth_code=$AUTH_CODE" 2>/dev/null || true)
+    TOKEN=$(echo "$RESP" | jq -r '.access_token // empty' 2>/dev/null || true)
+    if [ -n "$TOKEN" ]; then
+      echo "$TOKEN"
+      return 0
+    fi
+    echo "(Saved auth code expired, re-authenticating...)" >&2
+  fi
 
-# --- Step 3: List .makerbot files and ask user to pick one ---
-echo ""
+  # Need fresh authentication
+  authenticate
+  RESP=$(curl -sf "$PRINTER/auth?response_type=token&client_id=$CLIENT_ID&client_secret=$CLIENT_SECRET&context=$context&auth_code=$AUTH_CODE")
+  TOKEN=$(echo "$RESP" | jq -r '.access_token // empty' 2>/dev/null || true)
+  if [ -n "$TOKEN" ]; then
+    echo "$TOKEN"
+    return 0
+  fi
+
+  echo "Error: Failed to get $context token." >&2
+  echo "Response: $RESP" >&2
+  return 1
+}
+
+authenticate() {
+  echo "Requesting authorization from printer at $PRINTER ..." >&2
+  RESP=$(curl -sf "$PRINTER/auth?response_type=code&client_id=$CLIENT_ID&client_secret=$CLIENT_SECRET")
+  ANSWER_CODE=$(echo "$RESP" | jq -r '.answer_code')
+
+  if [ -z "$ANSWER_CODE" ] || [ "$ANSWER_CODE" = "null" ]; then
+    echo "Error: Failed to reach printer at $PRINTER" >&2
+    echo "Response: $RESP" >&2
+    exit 1
+  fi
+
+  echo "" >&2
+  echo ">>> Press the knob/button on your MakerBot+ to authorize <<<" >&2
+  echo "" >&2
+
+  while true; do
+    RESP=$(curl -sf "$PRINTER/auth?response_type=answer&client_id=$CLIENT_ID&client_secret=$CLIENT_SECRET&answer_code=$ANSWER_CODE")
+    ANSWER=$(echo "$RESP" | jq -r '.answer')
+
+    case "$ANSWER" in
+      accepted)
+        AUTH_CODE=$(echo "$RESP" | jq -r '.code')
+        echo "Authorized!" >&2
+        save_config
+        return 0
+        ;;
+      pending)
+        sleep 2
+        ;;
+      *)
+        echo "Authorization failed: $ANSWER" >&2
+        exit 1
+        ;;
+    esac
+  done
+}
+
+# --- List .makerbot files and ask user to pick one ---
 FILES=()
 while IFS= read -r -d '' f; do
   FILES+=("$f")
@@ -58,6 +113,7 @@ if [ ${#FILES[@]} -eq 0 ]; then
   exit 1
 fi
 
+echo ""
 echo "Available .makerbot files:"
 for i in "${!FILES[@]}"; do
   fname=$(basename "${FILES[$i]}")
@@ -75,62 +131,36 @@ fi
 
 FILE="${FILES[$((CHOICE-1))]}"
 FILENAME=$(basename "$FILE")
-echo "Selected: $FILENAME"
+# Slugify: lowercase, replace non-alphanumeric (except dots/hyphens) with underscores, collapse multiples
+UPLOAD_NAME=$(echo "$FILENAME" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9._-]/_/g' | sed 's/__*/_/g' | sed 's/^_//;s/_\./\./')
+echo "Selected: $FILENAME -> $UPLOAD_NAME"
 
-# --- Step 4: Get a PUT token and upload ---
+# --- Upload file ---
 echo ""
 echo "Obtaining upload token..."
-RESP=$(curl -sf "$PRINTER/auth?response_type=token&client_id=$CLIENT_ID&client_secret=$CLIENT_SECRET&context=put&auth_code=$AUTH_CODE")
-PUT_TOKEN=$(echo "$RESP" | jq -r '.access_token')
-
-if [ -z "$PUT_TOKEN" ] || [ "$PUT_TOKEN" = "null" ]; then
-  echo "Error: Failed to get PUT token."
-  echo "Response: $RESP"
-  exit 1
-fi
-
-# URL-encode the filename for HTTP requests
-ENCODED_FILENAME=$(python3 -c "import urllib.parse; print(urllib.parse.quote('$FILENAME'))")
+PUT_TOKEN=$(get_token "put")
 
 echo "Uploading $FILENAME to printer..."
 UPLOAD_RESP=$(curl -sf -X PUT \
   --data-binary "@$FILE" \
   -H "Content-Type: application/octet-stream" \
-  "$PRINTER/things/$ENCODED_FILENAME?token=$PUT_TOKEN")
+  "$PRINTER/things/$UPLOAD_NAME?token=$PUT_TOKEN")
 echo "Upload response: $UPLOAD_RESP"
 
-# --- Step 5: Get a JSON-RPC token and start the print ---
+# --- Start print via JSON-RPC ---
 echo ""
 echo "Obtaining print control token..."
-RESP=$(curl -sf "$PRINTER/auth?response_type=token&client_id=$CLIENT_ID&client_secret=$CLIENT_SECRET&context=jsonrpc&auth_code=$AUTH_CODE")
-RPC_TOKEN=$(echo "$RESP" | jq -r '.access_token')
+RPC_TOKEN=$(get_token "jsonrpc")
 
-if [ -z "$RPC_TOKEN" ] || [ "$RPC_TOKEN" = "null" ]; then
-  echo "Warning: Could not get JSON-RPC token. File was uploaded but print must be started manually."
-  echo "Response: $RESP"
-  exit 0
-fi
-
-echo "Starting print via JSON-RPC..."
-
-# Extract host from PRINTER URL
-PRINTER_HOST=$(echo "$PRINTER" | sed 's|http[s]*://||' | sed 's|/.*||' | sed 's|:.*||')
-echo "Connecting to $PRINTER_HOST:9999..."
+echo "Starting print on $PRINTER_HOST:9999..."
 
 {
-  # Handshake
   printf '{"jsonrpc":"2.0","id":"1","method":"handshake","params":{}}\n'
   sleep 1
-
-  # Authenticate
   printf '{"jsonrpc":"2.0","id":"2","method":"authenticate","params":{"access_token":"%s"}}\n' "$RPC_TOKEN"
   sleep 1
-
-  # Start print
-  printf '{"jsonrpc":"2.0","id":"3","method":"print","params":{"filepath":"/home/things/%s","transfer_wait":false}}\n' "$ENCODED_FILENAME"
+  printf '{"jsonrpc":"2.0","id":"3","method":"print","params":{"filepath":"/home/things/%s","transfer_wait":false}}\n' "$UPLOAD_NAME"
   sleep 1
-
-  # Confirm build plate cleared
   printf '{"jsonrpc":"2.0","id":"4","method":"process_method","params":{"method":"build_plate_cleared"}}\n'
   sleep 2
 } | nc -w 5 "$PRINTER_HOST" 9999 | while IFS= read -r line; do

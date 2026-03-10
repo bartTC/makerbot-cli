@@ -1,43 +1,73 @@
-# makerbot-print
+# makerbot-cli
 
-Print to a MakerBot+ (5th gen) over the local network from the command line.
+A command-line tool to upload and print `.makerbot` files to a MakerBot Replicator+ (5th gen) over the local network.
 
-## How it works
+## Install
 
-The MakerBot+ exposes a local HTTP API for authentication and file upload, and a JSON-RPC interface on port 9999 for printer control. The script handles the full flow:
+```sh
+curl -o print.sh https://raw.githubusercontent.com/bartTC/makerbot-cli/main/print.sh && chmod +x print.sh
+```
 
-1. **Authenticate** via the printer's `/auth` endpoint (OAuth-like flow)
-2. **You press the knob** on the printer to approve
-3. **Pick a `.makerbot` file** from the current directory
-4. **Upload** the file via HTTP PUT
-5. **Start the print** via JSON-RPC
-
-## Requirements
+### Requirements
 
 - `curl`
 - `jq` — install with `brew install jq`
 - `nc` (netcat) — preinstalled on macOS
-- `python3` — for URL-encoding filenames
+- `python3` — preinstalled on macOS
 
-## Usage
+## Step 1: Prepare a print file
 
-Place your `.makerbot` files in any directory, then run:
+The MakerBot desktop software is discontinued but still needed to slice STL files.
+
+1. Open **MakerBot Print**
+2. Go to **Add a Printer** → **Add an Unconnected Printer** → **Replicator 5th Gen**
+3. Import and arrange your STL file
+4. Choose **Export** to generate a `.makerbot` file
+5. Save it in the same directory as `print.sh`
+
+## Step 2: Print
 
 ```sh
 ./print.sh
 ```
 
-To use a different printer IP (default is `10.0.0.100`):
+On first run you'll be prompted for the printer's IP address. Settings and auth tokens are saved to `~/.makerbotprint` so subsequent runs skip the setup. If the saved token expires, you'll automatically be asked to press the knob on the printer again.
 
-```sh
-MAKERBOT_IP=http://192.168.1.50 ./print.sh
+### Example
+
+```
+❯ ./print.sh
+Requesting authorization from printer at http://10.0.0.100 ...
+
+>>> Press the knob/button on your MakerBot+ to authorize <<<
+
+Authorized!
+
+Available .makerbot files:
+  1) MR_Box_100x25x68mm.makerbot  (1593 KB)
+
+Select file to print [1-1]: 1
+Selected: MR_Box_100x25x68mm.makerbot
+
+Obtaining upload token...
+Uploading MR_Box_100x25x68mm.makerbot to printer...
+Upload response: <h1>BirdWing FastCGI</h1>
+Successfully uploaded file /things/MR_Box_100x25x68mm.makerbot?token=rdnBUgHSoEMLiindUPfIurgEqXXdIdlk
+
+Obtaining print control token...
+Starting print via JSON-RPC...
+
+Done! Print job sent for: MR_Box_100x25x68mm.makerbot
 ```
 
-## Notes
+## How it works
 
-- The upload token is **one-time use** — each print requires pressing the knob to re-authorize.
-- The `.makerbot` file must be sliced for your specific printer model. Use MakerBot Print or MakerBot CloudPrint to slice STL files with the correct printer profile.
+The MakerBot+ exposes a local HTTP API for authentication and file upload, and a JSON-RPC interface on port 9999 for printer control. The script handles the full OAuth-like auth flow, uploads via HTTP PUT, and triggers the print via JSON-RPC.
 
-## License
+## Settings
 
-MIT
+Settings are stored in `~/.makerbotprint`. To reset, simply delete the file:
+
+```sh
+rm ~/.makerbotprint
+```

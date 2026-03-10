@@ -6,5 +6,8 @@
 # macOS
 .DS_Store
 
+# Settings (contains auth tokens)
+.makerbotprint
+
 # Claude Code
 .claude/
