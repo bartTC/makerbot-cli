@@ -2,6 +2,10 @@
 
 A command-line tool to upload and print `.makerbot` files to a MakerBot Replicator+ (5th gen) over the local network.
 
+## Why?
+
+The MakerBot Print desktop app had trouble connecting to the printer on macOS — it repeatedly asked for authentication, immediately lost the connection, and asked again in an endless loop. This script is a workaround that talks directly to the printer's local network API, bypassing the broken desktop software entirely.
+
 ## Install
 
 ```sh
