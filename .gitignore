@@ -1,0 +1,10 @@
+# Print files
+*.makerbot
+*.stl
+*.thing
+
+# macOS
+.DS_Store
+
+# Claude Code
+.claude/
